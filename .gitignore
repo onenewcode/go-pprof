@@ -1,0 +1,11 @@
+capture-*/
+e2e/*
+!e2e/.gitkeep
+bin/
+dist/
+*.prof
+*.pb.gz
+*.out
+*.test
+coverage.txt
+coverage.out
