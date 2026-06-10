@@ -166,12 +166,17 @@ curl "http://127.0.0.1:8080/rpc/timeout?downstream_ms=200&timeout_ms=50"
 
 ## Full Guide
 
-See `docs/profiling-guide.md` for:
+See `docs/profiling-guide.md` for a project-independent study guide covering:
 
-- how each DB and RPC route is modeled
-- how to capture profiles manually from `/debug/pprof/*`
-- how to capture full bundles with `scripts/capture.sh`
+- monitoring vs observability vs profiling
+- Golden Signals, RED, and USE
+- metrics, logs, traces, and profiles
 - how to analyze `cpu`, `heap`, `allocs`, `goroutine`, `mutex`, `block`, and `trace`
-- how to use `top`, `top -cum`, `list`, `tree`, `peek`, and `web`
-- scenario playbooks for CPU, memory, DB pool pressure, RPC fanout, retries, and timeouts
-- how the real-process `scripts/e2e.sh` workflow captures and analyzes representative bundles
+- how to use `top`, `top -cum`, `tree`, `list`, `peek`, and flame-graph views
+- practical methodology for profiling databases, queues, fanout, retries, and timeouts
+
+Repo-specific notes:
+
+- `scripts/e2e.sh` now captures one mixed bundle per run under `./e2e/<timestamp>/`
+- default E2E mode keeps both raw artifacts and text companions; set `KEEP_TEXT_ARTIFACTS=0` for a lean bundle
+- `scripts/capture.sh` is still the scenario-oriented manual capture tool
