@@ -4,12 +4,13 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/capture.sh [-s scenario] [-b base_url] [-d duration] [-c concurrency] [-o output_dir] [-m]
+  scripts/capture.sh [-s scenario] [-b base_url] [-d duration] [-c concurrency] [-o output_dir] [-p output_prefix] [-m]
 
 Examples:
   scripts/capture.sh -s cpu
   scripts/capture.sh -s db-query -d 10s -c 8
   scripts/capture.sh -s rpc-fanout -d 10s -c 4
+  scripts/capture.sh -s cpu -o ./e2e/20260610-123456 -p cpu-
   scripts/capture.sh -s cpu -m
   scripts/capture.sh -s mutex -d 10s -c 20
   scripts/capture.sh -s alloc -b http://127.0.0.1:8080 -o ./manual-alloc
@@ -23,6 +24,7 @@ Options:
   -d  Capture duration. Default: 5s
   -c  Load concurrency. Default: 10
   -o  Output directory. Default: ./capture-<timestamp>-<scenario>
+  -p  Optional filename prefix inside the output directory. Example: cpu-
   -m  Minimal artifacts: keep only profiles and trace, skip txt sidecar files.
   -h  Show this help.
 EOF
@@ -128,15 +130,17 @@ base_url="http://127.0.0.1:8080"
 duration_raw="5s"
 concurrency=10
 output_dir=""
+output_prefix=""
 minimal_artifacts=0
 
-while getopts ":s:b:d:c:o:mh" opt; do
+while getopts ":s:b:d:c:o:p:mh" opt; do
   case "$opt" in
     s) scenario=$OPTARG ;;
     b) base_url=${OPTARG%/} ;;
     d) duration_raw=$OPTARG ;;
     c) concurrency=$OPTARG ;;
     o) output_dir=$OPTARG ;;
+    p) output_prefix=$OPTARG ;;
     m) minimal_artifacts=1 ;;
     h)
       usage
@@ -173,9 +177,9 @@ if [[ $trace_seconds -gt 5 ]]; then
   trace_seconds=5
 fi
 
-load_cpu_log="$output_dir/load-cpu.txt"
-load_trace_log="$output_dir/load-trace.txt"
-load_snapshots_log="$output_dir/load-snapshots.txt"
+load_cpu_log="$output_dir/${output_prefix}load-cpu.txt"
+load_trace_log="$output_dir/${output_prefix}load-trace.txt"
+load_snapshots_log="$output_dir/${output_prefix}load-snapshots.txt"
 
 if [[ $minimal_artifacts -eq 1 ]]; then
   load_cpu_log=/dev/null
@@ -183,9 +187,25 @@ if [[ $minimal_artifacts -eq 1 ]]; then
   load_snapshots_log=/dev/null
 fi
 
-capture_with_load "$duration_raw" "$concurrency" "$target_url" "$base_url/debug/pprof/profile?seconds=$duration_seconds" "$output_dir/cpu.prof" "$load_cpu_log"
-capture_with_load "${trace_seconds}s" "$concurrency" "$target_url" "$base_url/debug/pprof/trace?seconds=$trace_seconds" "$output_dir/trace.out" "$load_trace_log"
-capture_snapshots "$duration_raw" "$concurrency" "$target_url" "$base_url" "$output_dir" "$load_snapshots_log"
+capture_with_load "$duration_raw" "$concurrency" "$target_url" "$base_url/debug/pprof/profile?seconds=$duration_seconds" "$output_dir/${output_prefix}cpu.prof" "$load_cpu_log"
+capture_with_load "${trace_seconds}s" "$concurrency" "$target_url" "$base_url/debug/pprof/trace?seconds=$trace_seconds" "$output_dir/${output_prefix}trace.out" "$load_trace_log"
+
+snapshots_dir=$output_dir
+if [[ -n $output_prefix ]]; then
+  snapshots_dir=$(mktemp -d)
+fi
+
+capture_snapshots "$duration_raw" "$concurrency" "$target_url" "$base_url" "$snapshots_dir" "$load_snapshots_log"
+
+if [[ -n $output_prefix ]]; then
+  mv "$snapshots_dir/heap.prof" "$output_dir/${output_prefix}heap.prof"
+  mv "$snapshots_dir/allocs.prof" "$output_dir/${output_prefix}allocs.prof"
+  mv "$snapshots_dir/goroutine.prof" "$output_dir/${output_prefix}goroutine.prof"
+  mv "$snapshots_dir/mutex.prof" "$output_dir/${output_prefix}mutex.prof"
+  mv "$snapshots_dir/block.prof" "$output_dir/${output_prefix}block.prof"
+  mv "$snapshots_dir/threadcreate.prof" "$output_dir/${output_prefix}threadcreate.prof"
+  rmdir "$snapshots_dir"
+fi
 
 if [[ $minimal_artifacts -eq 0 ]]; then
   {
@@ -195,7 +215,7 @@ if [[ $minimal_artifacts -eq 0 ]]; then
     echo "duration=$duration_raw"
     echo "concurrency=$concurrency"
     echo "captured_at=$(date -Iseconds)"
-  } > "$output_dir/metadata.txt"
+  } > "$output_dir/${output_prefix}metadata.txt"
 fi
 
 echo "artifacts saved to $output_dir"

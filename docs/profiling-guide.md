@@ -1,824 +1,760 @@
-# Go Profiling Guide: Methodology First
+# Performance Monitoring and Profiling Study Guide
 
-This guide is intentionally methodology-heavy.
+This document is intentionally project-independent.
 
-It is not just a list of `pprof` commands. The real goal is to build a repeatable way of thinking:
+It is written as a learning guide for studying performance monitoring, observability, and profiling in real systems. You can use it with any service, not just one specific repository.
 
-> Do not collect profiles first and hope insight appears later. Start with a question, choose the smallest useful evidence set, and then interpret that evidence against a concrete hypothesis.
+If you remember only one sentence, remember this:
 
-This repository gives you two kinds of training targets:
+> Good performance work starts with a precise question, uses the smallest useful evidence set, and moves from symptom to mechanism instead of from tool to guess.
 
-- runtime-shaped problems: CPU saturation, allocation churn, retained heap, goroutine growth, mutex contention, blocking, I/O, and failure paths
-- business-shaped problems: database query cost, transaction serialization, connection pool pressure, RPC fanout, retries, and timeouts
+## 1. The Big Picture
 
-The service exposes `pprof` under `/debug/pprof/*`, and the scripts in `scripts/` let the project drive itself: start load, capture profiles, and verify the result.
+Performance work is not one thing. It is a stack of related disciplines:
 
-## 1. Build the Right Mental Model
+- monitoring: watching the health and behavior of systems over time
+- observability: understanding internal behavior from external outputs
+- troubleshooting: finding the cause of latency, errors, or resource waste
+- profiling: measuring where code spends CPU time, memory, lock wait, allocation traffic, or scheduling delay
+- capacity planning: understanding how systems behave as traffic and load increase
 
-### 1.1 Question First, Tool Second
+These are connected.
 
-The wrong order looks like this:
+For example:
 
-1. capture many profiles
-2. open `top`
-3. scan for a hot function
-4. start changing code
+- monitoring tells you that latency is rising
+- tracing shows that the slow time is in a database call
+- metrics show DB pool wait is increasing
+- profiling shows allocation churn in query processing
+- then code or architecture changes become much easier to justify
 
-The right order looks like this:
+## 2. Monitoring, Observability, and Profiling Are Not the Same
 
-1. define the symptom
-2. form a hypothesis
-3. choose the most relevant profile type
-4. choose the scenario that amplifies the hypothesis
-5. collect evidence
-6. decide what the evidence supports or rejects
+### Monitoring
 
-Examples of useful hypotheses:
+Monitoring answers:
 
-- "`/db/pool` is slow because workers are waiting for a small pool, not because the request body is CPU-heavy."
-- "`/rpc/fanout` gets slow because fanout width multiplies downstream cost and scheduling overhead."
-- "`/db/query` allocates too much because `rows * row_size` creates heavy short-lived objects."
-- "`/rpc/timeout` fails because the caller deadline is shorter than downstream latency, and cancellation propagates correctly."
+- is the service healthy right now?
+- did latency, traffic, or error rate change?
+- are resources close to saturation?
 
-`pprof` and `trace` are evidence collectors. They are not conclusions.
+Typical tools:
 
-### 1.2 Keep Raw Evidence, Generate Views On Demand
+- Prometheus
+- Grafana
+- Datadog
+- CloudWatch
+- vendor APM dashboards
 
-A profile file is source evidence.
+### Observability
 
-A text summary such as `cpu-top.txt` is a derived view of that evidence.
+Observability answers:
 
-That distinction matters. Derived views can always be regenerated later. Raw evidence cannot.
+- why is the system behaving like this?
+- which internal component is responsible?
+- how did the request move through the system?
 
-That is why this project now supports both modes:
+Typical signals:
 
-- default `capture.sh` behavior keeps text sidecars such as load logs and metadata
-- `capture.sh -m` keeps only the minimal raw artifacts
-- `scripts/e2e.sh` keeps text artifacts by default and stores every run under `./e2e/`
-- `KEEP_TEXT_ARTIFACTS=0 bash scripts/e2e.sh` switches E2E into lean mode when you only want raw profiles
+- metrics
+- logs
+- traces
+- profiles
 
-This gives you an explicit choice:
+### Profiling
 
-- keep the convenient text summaries by default
-- or explicitly switch to the minimum durable evidence set when you want a lean archive
+Profiling answers:
 
-Generate a text summary only when you actually need it:
+- where is CPU actually spent?
+- where are allocations happening?
+- what stays live in memory?
+- where is lock time accumulating?
+- how much work is repeated by retries or fanout?
 
-```bash
-go tool pprof -top -nodecount=20 bin/go-pprof ./capture-<timestamp>-<scenario>/cpu.prof
-```
+Common Go tools:
 
-### 1.3 Do Not Treat `top` As the Answer
+- `pprof`
+- `go tool trace`
+- runtime profiles such as CPU, heap, allocs, goroutine, mutex, and block
 
-`top` is a starting point, not a verdict.
+## 3. The Core Mental Model
 
-Common mistakes:
+Never start with tools.
 
-- treating the hottest flat symbol as the root cause
-- reading CPU samples as if they directly explained wall-clock latency
-- ignoring cumulative cost
-- comparing profiles collected under different loads and calling it a conclusion
+Start with a symptom, then build a hypothesis, then choose evidence.
 
-A better pattern is:
+Bad workflow:
 
-- use `top` to find what looks expensive
-- use `top -cum` to find which entry points accumulate the most downstream cost
-- use `list` to map samples back to source lines
-- use `tree` to understand call structure
-- use `trace` when the real problem is waiting, scheduling, cancellation, or timeout behavior
+1. collect many dashboards and profiles
+2. look for something that seems large
+3. change code
+4. hope the issue goes away
 
-## 2. A Repeatable Profiling Workflow
+Better workflow:
 
-This workflow works well both in this playground and in real services.
+1. define the symptom precisely
+2. choose the likely performance axis
+3. form a falsifiable hypothesis
+4. collect only the evidence that can confirm or reject it
+5. compare before and after under controlled conditions
 
-### Step 1: Define the Symptom Precisely
+Example hypotheses:
 
-Start by forcing the symptom into a concrete sentence.
+- latency is dominated by database pool waiting, not query execution
+- high CPU comes from JSON encoding rather than business logic
+- heap stays high because objects remain referenced too long
+- retries multiply total work even though each attempt is cheap
+- timeouts come from downstream delay exceeding caller deadlines
 
-Good:
+## 4. Start With the Four Main Performance Axes
 
-- "Latency spikes when concurrency increases from 16 to 64."
-- "Heap does not fall back after a burst."
-- "Timeouts increase when downstream latency reaches 200 ms."
-- "CPU climbs during fanout traffic."
+Most problems can be approached through one of four first lenses:
 
-Weak:
-
-- "It feels slow."
-- "Go seems expensive."
-- "The framework might be the issue."
-
-### Step 2: Translate the Symptom Into a Performance Axis
-
-Most issues start in one of four buckets:
-
-| Axis | Typical symptom | Primary evidence |
+| Axis | Typical symptom | Best first evidence |
 | --- | --- | --- |
-| compute-heavy | high CPU, lower throughput | CPU profile |
-| allocation-heavy | high GC churn, short-lived objects | allocs, heap |
+| compute-heavy | high CPU, reduced throughput | CPU profile, flame graph |
+| allocation-heavy | high GC, short-lived object churn | allocs, heap |
 | wait-heavy | high latency with modest CPU | mutex, block, trace |
-| concurrency/call-chain amplification | fanout, retries, timeouts, goroutine growth | trace, goroutine, CPU |
+| call-chain amplification | fanout, retries, timeouts, goroutine growth | trace, goroutine, CPU |
 
-You do not need to be perfectly right here. You just need to choose a strong starting direction.
+You do not need perfect certainty before starting. You only need a strong first hypothesis.
 
-### Step 3: Form a Falsifiable Hypothesis
+## 5. The Most Important Monitoring Frameworks
 
-A useful hypothesis can be disproved.
+### 5.1 The Four Golden Signals
+
+Popularized by SRE practice, these are the first four signals many teams monitor:
+
+- latency: how long requests or operations take
+- traffic: how much demand the system receives
+- errors: how often requests fail
+- saturation: how close resources are to limits
+
+These are useful because they map directly to user experience and infrastructure stress.
+
+### 5.2 RED Method
+
+Useful for request-driven systems:
+
+- Rate: requests per second
+- Errors: failed requests per second or percentage
+- Duration: latency distribution, especially p50, p95, p99
+
+Great for:
+
+- HTTP APIs
+- RPC services
+- worker fleets with request-style jobs
+
+### 5.3 USE Method
+
+Useful for infrastructure and shared resources:
+
+- Utilization
+- Saturation
+- Errors
+
+Great for:
+
+- CPU
+- memory
+- disks
+- network interfaces
+- thread pools
+- connection pools
+- queues
+
+## 6. What to Monitor First
+
+If you were building monitoring from scratch, start here.
+
+### Service-level metrics
+
+- request rate
+- success rate
+- error rate
+- latency percentiles: p50, p95, p99
+- timeout rate
+- retry rate
+
+### Resource metrics
+
+- CPU usage
+- memory usage
+- RSS / working set
+- disk I/O
+- network I/O
+- open file descriptors
+- container restart count
+
+### Go runtime metrics
+
+- goroutine count
+- GC pause time
+- allocation rate
+- heap inuse / heap alloc
+- thread count
+- mutex contention when relevant
+- block profile when waiting dominates
+
+### Data and dependency metrics
+
+- DB query latency
+- DB pool wait time
+- DB connection usage
+- cache hit rate
+- queue lag
+- downstream RPC latency
+- downstream error rate
+- downstream timeout rate
+
+## 7. Metrics Tell You “What Changed,” Not Always “Why”
+
+Metrics are excellent for:
+
+- trend detection
+- alerting
+- regression comparison
+- identifying the start time of a problem
+
+Metrics are weak at:
+
+- showing exact call structure
+- explaining which line of code is hot
+- proving why two operations differ internally
+
+That is why metrics should lead you to logs, traces, or profiles instead of replacing them.
+
+## 8. Logs: Best for Events, Context, and Failure Details
+
+Logs are strongest when you need:
+
+- the exact error message
+- request IDs or correlation IDs
+- event ordering within a request
+- unusual branches such as retries, fallbacks, or feature flags
+
+Logs are weak when:
+
+- volume is too high
+- formatting is inconsistent
+- you need statistical summaries across many requests
+
+Good logging discipline:
+
+- log structured fields, not only free text
+- include request IDs and trace IDs
+- distinguish expected failures from exceptional failures
+- avoid noisy logs that drown out useful anomalies
+
+## 9. Traces: Best for Cross-Service Latency and Ordering
+
+Tracing is often the best tool when the question is not “who burned CPU?” but “where did the time go?”
+
+Tracing answers:
+
+- which span or dependency dominates request latency
+- how a request flows through services
+- where retries, queue waits, or downstream delays occur
+- which step timed out first
+
+Tracing is especially valuable for:
+
+- RPC systems
+- fanout workflows
+- asynchronous workflows
+- timeout and cancellation debugging
+- database-heavy request paths
+
+Typical trace interpretation questions:
+
+- which span is longest?
+- which child span dominates the parent?
+- does the critical path match intuition?
+- are retries visible as repeated sibling spans?
+- is the timeout occurring upstream or downstream?
+
+## 10. Profiling: When You Need Code-Level Cost
+
+Profiles are the best tool when you need to move from “this system is slow” to “this function or path is expensive.”
+
+The most common profile types in Go are:
+
+- CPU profile
+- heap profile
+- allocs profile
+- goroutine profile
+- mutex profile
+- block profile
+- execution trace
+
+### CPU profile
+
+Use it when asking:
+
+- where is CPU time spent?
+- which call path accumulates the most compute cost?
+- is a hotspot in my code or a library/runtime function?
+
+### Heap profile
+
+Use it when asking:
+
+- what is still live in memory?
+- why does memory stay high after the burst?
+
+### Allocs profile
+
+Use it when asking:
+
+- which code paths allocate most over time?
+- why is GC pressure high even when heap does not remain huge?
+
+### Goroutine profile
+
+Use it when asking:
+
+- who is creating goroutines?
+- what are they blocked on?
+- is goroutine growth proportional to fanout or retries?
+
+### Mutex profile
+
+Use it when asking:
+
+- where does lock wait time accumulate?
+- is serialized work dominating latency?
+
+### Block profile
+
+Use it when asking:
+
+- where are goroutines parked or waiting?
+- is queueing or channel waiting more important than compute?
+
+### Trace
+
+Use `go tool trace` when asking:
+
+- how is wall-clock time distributed?
+- when did an event happen?
+- what happened before a timeout?
+- how were goroutines scheduled?
+
+## 11. A Methodology for Profiling
+
+### Step 1: Make the symptom concrete
 
 Examples:
 
-- "Latency is dominated by pool waiting, not by query execution."
-- "Increasing `rows` hurts allocs more than increasing `query_ms`."
-- "Retries are multiplying total work even though each attempt is small."
-- "The caller context cancels before the downstream sleep finishes."
+- p99 latency doubled during a traffic burst
+- heap remains high after background jobs complete
+- CPU spikes only during fanout traffic
+- timeouts appear when downstream latency exceeds 200 ms
 
-Avoid vague guesses like:
-
-- "Maybe GC is weird."
-- "Maybe Gin is slow."
-- "Let's collect some profiles and see."
-
-### Step 4: Choose the Scenario That Amplifies the Hypothesis
-
-The routes in this repo are not trying to be complete production simulations. They are designed to exaggerate one performance shape at a time.
-
-That is exactly what you want for learning and diagnosis.
+### Step 2: Pick one question
 
 Examples:
 
-- if you suspect raw compute cost, start with `/cpu`
-- if you suspect short-lived allocation churn, start with `/alloc` or `/db/query`
-- if you suspect retained memory, start with `/retain`
-- if you suspect lock contention, start with `/mutex` or `/db/tx`
-- if you suspect connection starvation, start with `/db/pool`
-- if you suspect call-chain amplification, start with `/rpc/fanout`
-- if you suspect cancellation and deadline propagation, start with `/rpc/timeout`
+- is the problem compute, allocation, waiting, or call-chain amplification?
+- is the parent expensive, or are the children expensive?
+- is the issue in the happy path or the failure path?
 
-### Step 5: Change One Variable Per Experiment
+### Step 3: Change one variable at a time
 
-This is one of the most important rules in performance work.
+Never change all of these at once:
 
-Bad experiment:
+- concurrency
+- payload size
+- retry count
+- pool size
+- timeout threshold
 
-- increase concurrency
-- increase rows
-- shrink pool size
-- increase payload size
-- compare before and after
+Controlled experiments are the difference between evidence and guesswork.
 
-That experiment tells you almost nothing.
+### Step 4: Compare signals, not just one tool
 
-Good experiment:
+A robust investigation often looks like this:
 
-- keep all parameters fixed except one
-- change only the variable tied to the hypothesis
-- record the exact command used
+- metrics show p99 latency increased
+- traces show downstream calls dominate critical path
+- CPU profile shows encoding cost is low
+- block profile shows pool waiting is high
+- conclusion: queueing, not compute, is the real bottleneck
 
-Example for `/db/query`:
+## 12. How to Read `pprof` Output
 
-```bash
-curl "http://127.0.0.1:8080/db/query?loops=200&rows=32&row_size=256&query_ms=2&pool_size=8"
-curl "http://127.0.0.1:8080/db/query?loops=200&rows=256&row_size=256&query_ms=2&pool_size=8"
-```
-
-The only changed variable is `rows`, so the alloc difference is interpretable.
-
-### Step 6: Explain Profiles Together With Request Parameters
-
-A profile without the scenario parameters is incomplete evidence.
-
-If `/rpc/retry` gets slower, you need to explain it with:
-
-- `failures`
-- `max_attempts`
-- `delay_ms`
-- success or failure path
-
-If `/db/pool` degrades, you need to explain it with:
-
-- `workers`
-- `pool_size`
-- `query_ms`
-
-Always interpret the profile and the request shape together.
-
-## 3. What Each Route Is Teaching You
-
-## 3.1 Runtime-Focused Routes
-
-| Route | Main lesson | Best starting question |
-| --- | --- | --- |
-| `/cpu` | pure compute hot paths | who is consuming CPU? |
-| `/alloc` | short-lived allocations | who is allocating repeatedly? |
-| `/retain` | retained objects | why does heap stay high? |
-| `/goroutine` | goroutine growth and scheduling | who is creating and parking goroutines? |
-| `/mutex` | lock contention | where is time lost on locks? |
-| `/block` | channel and parking waits | why is latency high while CPU is not? |
-| `/io` | syscall and timing behavior | is time spent in work or waiting? |
-| `/error` | unhappy path cost | how expensive is the failure path? |
-| `/work` | quick mixed smoke load | what does a mixed path look like? |
-
-## 3.2 Database-Shaped Routes
-
-These routes do not talk to a real database. They isolate the performance shapes that often appear around `database/sql` and query processing.
-
-### `/db/query`
-
-This route trains you to reason about:
-
-- query delay versus row materialization cost
-- short-lived allocation pressure from row scans
-- how `rows` and `row_size` affect allocs differently
-- whether pool size has started to matter
-
-It is a good stand-in for:
-
-- ORM result scanning
-- large result sets
-- object creation that dies quickly after request completion
-
-### `/db/tx`
-
-This route trains you to reason about:
-
-- serialized work inside a transaction-like critical section
-- lock hold time versus actual compute cost
-- high latency with relatively modest CPU
-
-It is a good stand-in for:
-
-- hot-row updates
-- transaction sections that hold a lock while also doing slower work
-- systems where throughput looks fine until contention appears
-
-### `/db/pool`
-
-This route trains you to reason about:
-
-- worker count greatly exceeding pool size
-- time spent waiting for a resource rather than executing logic
-- why block and trace can be more useful than CPU profiles
-
-It is a good stand-in for:
-
-- too few DB connections
-- bursty upstream concurrency
-- systems where queries are not individually slow, but queueing dominates latency
-
-## 3.3 RPC-Shaped Routes
-
-These routes train you to reason about call-chain amplification.
-
-### `/rpc/call`
-
-This is the single downstream call baseline.
-
-Use it to study:
-
-- fixed per-call overhead
-- payload size effects
-- loopback HTTP cost and downstream handler cost together
-
-### `/rpc/fanout`
-
-This route creates one-to-many downstream calls.
-
-Use it to study:
-
-- fanout width
-- cumulative downstream cost
-- goroutine scheduling overhead
-- why an entry handler may not look heavy in flat cost while still dominating cumulatively
-
-### `/rpc/retry`
-
-This route models transient failure followed by retry.
-
-Use it to study:
-
-- repeated work across attempts
-- failure-path cost
-- why a single cheap attempt can still become an expensive request overall
-
-### `/rpc/timeout`
-
-This route models caller deadline expiration.
-
-Use it to study:
-
-- deadline propagation
-- cancellation behavior
-- failure as an intentional signal rather than a bug
-- why trace is often more explanatory than CPU in timeout scenarios
-
-## 4. Symptom -> Route -> Profile Matrix
-
-Use this as a fast field reference.
-
-| Observed symptom | Best first route | Best first evidence | Strong second evidence |
-| --- | --- | --- | --- |
-| CPU is high | `/cpu` | CPU | trace |
-| GC churn or short-lived allocation spikes | `/alloc`, `/db/query` | allocs | heap |
-| heap stays high after traffic | `/retain` | heap | goroutine |
-| concurrency causes latency, CPU stays moderate | `/db/pool`, `/block` | block | trace |
-| lock-related waiting | `/mutex`, `/db/tx` | mutex | trace |
-| too many goroutines | `/goroutine`, `/rpc/fanout` | goroutine | trace |
-| downstream width hurts latency | `/rpc/fanout` | trace | CPU |
-| retries inflate total work | `/rpc/retry` | trace | CPU |
-| deadline exceeded becomes common | `/rpc/timeout` | trace | goroutine |
-| I/O-looking latency | `/io` | trace | CPU |
-
-The purpose of this matrix is not perfect truth. Its purpose is to help you choose a strong first move quickly.
-
-## 5. Choosing a Capture Mode
-
-## 5.1 Manual Capture: Best When the Question Is Already Clear
-
-Use manual capture when:
-
-- you already know the target route
-- you only need one profile type
-- you are comparing a small set of parameter combinations
-
-Examples:
-
-```bash
-go tool pprof http://127.0.0.1:8080/debug/pprof/profile?seconds=30
-go tool pprof http://127.0.0.1:8080/debug/pprof/heap
-go tool pprof http://127.0.0.1:8080/debug/pprof/allocs
-go tool pprof http://127.0.0.1:8080/debug/pprof/mutex
-go tool pprof http://127.0.0.1:8080/debug/pprof/block
-```
-
-## 5.2 `scripts/capture.sh`: Best When You Want a Reusable Artifact Bundle
-
-Use it when:
-
-- you want load to run while CPU and trace are captured
-- you want one command that creates a reusable profile bundle
-- you want to analyze the same sample repeatedly
-
-Examples:
-
-```bash
-bash scripts/capture.sh -s cpu
-bash scripts/capture.sh -s db-query -d 10s -c 8
-bash scripts/capture.sh -s rpc-fanout -d 10s -c 4
-```
-
-If you want text sidecars such as load summaries and metadata, the default behavior already keeps them.
-
-If you want only the minimal raw artifacts, use `-m`:
-
-```bash
-bash scripts/capture.sh -s db-pool -d 10s -c 4 -m
-```
-
-That mode is useful when:
-
-- you want to archive only source evidence
-- you do not want generated text noise
-- you prefer to derive reports later on demand
-
-## 5.3 `scripts/e2e.sh`: Best When You Want the Project to Prove Itself
-
-Run it like this:
-
-```bash
-bash scripts/e2e.sh
-```
-
-It will:
-
-- build `bin/go-pprof`
-- start a real server process
-- check runtime, DB, and RPC endpoints
-- capture three representative bundles: `cpu`, `db-query`, and `rpc-fanout`
-- verify that `go tool pprof` can parse those bundles
-
-By default, E2E keeps text artifacts and stores runs under:
-
-```text
-./e2e/<timestamp>/
-```
-
-If you want E2E to switch to lean mode, use:
-
-```bash
-KEEP_TEXT_ARTIFACTS=0 bash scripts/e2e.sh
-```
-
-That mode keeps the validation behavior but skips the text sidecars and `pprof -top` output files.
-
-## 6. How To Read Each Profile Type
-
-## 6.1 CPU Profile: Who Is Doing Compute Work
-
-Use it to answer:
-
-- which functions burn CPU
-- which call paths accumulate the most compute cost
-- whether retries or fanout multiply compute work
-
-Typical session:
-
-```bash
-go tool pprof bin/go-pprof ./capture-<timestamp>-<scenario>/cpu.prof
-```
-
-Inside `pprof`:
+The most common commands inside interactive `pprof` are:
 
 ```text
 top
 top -cum
-list runWorkload
 tree
-peek runDBQueryWorkload
+list <func>
+peek <name>
+web
 ```
 
-Reading rules:
+### What `top` is good for
 
-- high flat cost: the function itself is expensive
-- high cumulative cost: the function may mostly be an expensive entry point into deeper work
-- flat versus cumulative becomes especially important in fanout and downstream call paths
-
-## 6.2 Allocs Profile: Who Keeps Creating New Objects
+`top` is a hotspot table.
 
 Use it to answer:
 
-- which paths allocate the most over time
-- why GC pressure rises
-- why throughput drops even when retained heap is not huge
+- which functions have the highest self cost
+- which functions deserve deeper inspection
 
-Best scenarios:
+It does not directly show hierarchy.
 
-- `/alloc`
-- `/db/query`
-- `/rpc/fanout`
+### What `top -cum` is good for
 
-Reading rule:
+Use `top -cum` to find expensive entry paths.
 
-- `allocs` is about cumulative allocation traffic, not necessarily retained memory
+This helps you distinguish:
 
-## 6.3 Heap Profile: Who Is Still Alive
+- leaf hotspots
+- wrapper layers
+- business entry points that are cheap themselves but expensive through their children
 
-Use it to answer:
+### What `tree` is good for
 
-- which objects remain reachable
-- why memory does not come down after the burst
+Use `tree` to see textual call hierarchy.
 
-Best scenarios:
+Interactive:
 
-- `/retain`
-- retained or referenced result-path experiments around `/db/query`
-
-Practical distinction:
-
-- high `allocs` with modest `heap`: lots of allocation, short lifetime
-- high `heap`: objects remain live longer than expected
-
-## 6.4 Mutex and Block Profiles: Who Is Waiting
-
-These are the profiles that explain many "slow but not CPU-hot" systems.
-
-### Mutex
-
-Best scenarios:
-
-- `/mutex`
-- `/db/tx`
-
-Ask:
-
-- who holds the lock
-- who waits on the lock
-- whether lock hold time or frequency is the real problem
-
-### Block
-
-Best scenarios:
-
-- `/block`
-- `/db/pool`
-- `/rpc/timeout`
-
-Ask:
-
-- who is parking or waiting on a channel or resource
-- whether queueing dominates execution time
-
-## 6.5 Goroutine Profile: Who Is Spawning and Parking Concurrency
-
-Best scenarios:
-
-- `/goroutine`
-- `/rpc/fanout`
-- `/rpc/timeout`
-
-Ask:
-
-- who creates the goroutines
-- whether they are running, blocked, or waiting
-- whether goroutine count growth matches fanout width or timeout pressure
-
-## 6.6 Trace: Why Wall-Clock Time Is High
-
-Trace is often the best explanation tool when CPU alone is not enough.
-
-Use it to answer:
-
-- where a request spends real elapsed time
-- whether time is going to compute, waiting, I/O, retries, or cancellation
-- how goroutines are scheduled and resumed
-- how timeouts unfold across a request timeline
-
-Best scenarios:
-
-- `/io`
-- `/db/pool`
-- `/rpc/fanout`
-- `/rpc/retry`
-- `/rpc/timeout`
-
-Rule of thumb:
-
-- if latency is high but CPU is not, bring trace in early
-
-## 7. Method-Driven Walkthroughs for DB and RPC Scenarios
-
-## 7.1 `/db/query`
-
-Typical questions:
-
-- is row scanning driving allocations?
-- does increasing `rows` hurt more than increasing `query_ms`?
-- is object creation the real cost?
-
-Recommended workflow:
-
-1. keep `query_ms` and `pool_size` stable
-2. change only `rows`
-3. then change only `row_size`
-4. inspect `allocs` first
-5. use `heap` only to answer retained-memory questions
-6. bring in CPU if you suspect hashing or copy cost matters too
-
-Commands:
-
-```bash
-bash scripts/capture.sh -s db-query -d 10s -c 8
-go tool pprof bin/go-pprof ./capture-<timestamp>-db-query/allocs.prof
+```text
+tree
 ```
 
-Look for:
-
-- row materialization dominating allocation traffic
-- hashing or copy cost becoming visible in CPU
-- whether `rows` or `row_size` is the stronger multiplier
-
-## 7.2 `/db/tx`
-
-Typical questions:
-
-- is serialized work inside the transaction the bottleneck?
-- is latency being driven more by lock hold time than by compute cost?
-
-Recommended workflow:
-
-1. keep `steps` stable
-2. change only `lock_ms`
-3. inspect `mutex`
-4. use trace to see the waiting pattern in elapsed time
-
-Commands:
+CLI form:
 
 ```bash
-bash scripts/capture.sh -s db-tx -d 10s -c 8
-go tool pprof bin/go-pprof ./capture-<timestamp>-db-tx/mutex.prof
+go tool pprof -tree binary cpu.prof
 ```
 
-Look for:
+This is the best text view for answering:
 
-- relatively modest CPU with clearly inflated latency
-- contention showing up as waiting rather than compute
+- who called this function?
+- which child consumed most of the total cost?
+- how does work flow from framework code into application code and then into low-level leaf functions?
 
-## 7.3 `/db/pool`
+### What `list <func>` is good for
 
-This is one of the most valuable scenarios in the whole repo.
+Use it when you already know the interesting function and want annotated source lines.
 
-Typical questions:
+```text
+list myFunction
+```
 
-- are workers waiting for a scarce connection-like resource?
-- is the real issue queueing rather than query execution?
+### What the common fields mean
 
-Recommended workflow:
+When reading `top`, these fields matter most:
 
-1. keep `query_ms` stable
-2. reduce `pool_size`
-3. increase `workers`
-4. inspect `block` first
-5. use trace to explain how time is spent
+- `flat`: cost spent in the function itself, excluding children
+- `flat%`: `flat` as a percentage of all samples
+- `sum%`: running cumulative sum of `flat%` down the table
+- `cum`: cost spent in the function plus everything it called
+- `cum%`: `cum` as a percentage of all samples
 
-Commands:
+A very useful rule of thumb:
+
+- high `flat`, high `cum`, and they are close: likely a leaf hotspot
+- low `flat`, high `cum`: likely an entry or middle node delegating into expensive children
+- near-zero `flat`, high `cum`: likely a framework wrapper or routing path
+
+## 13. Flame Graphs and Visual Analysis
+
+If you want a flame-graph-style view, the browser UI is usually the best option.
+
+Open it like this:
 
 ```bash
-bash scripts/capture.sh -s db-pool -d 10s -c 4
-go tool pprof bin/go-pprof ./capture-<timestamp>-db-pool/block.prof
+go tool pprof -http=:0 binary cpu.prof
 ```
 
-Look for:
-
-- wait cost dominating execution cost
-- a strong example of "slow service with modest CPU"
-
-## 7.4 `/rpc/fanout`
-
-Typical questions:
-
-- how much does width amplify total cost?
-- when does scheduling overhead start to matter?
-- where is the cumulative cost hiding?
-
-Recommended workflow:
-
-1. keep `delay_ms` stable
-2. increase only `calls`
-3. inspect trace first
-4. inspect CPU cumulative cost second
-5. inspect goroutines if concurrency shape matters
-
-Commands:
+You can use the same pattern for other profile types too:
 
 ```bash
-bash scripts/capture.sh -s rpc-fanout -d 10s -c 4
-go tool trace ./capture-<timestamp>-rpc-fanout/trace.out
+go tool pprof -http=:0 binary allocs.prof
+go tool pprof -http=:0 binary heap.prof
+go tool pprof -http=:0 binary mutex.prof
+go tool pprof -http=:0 binary block.prof
 ```
 
-Look for:
+Once the UI opens:
 
-- cumulative downstream cost
-- a handler whose own flat cost is small but whose cumulative cost is large
-- scheduling and aggregation overhead emerging as width grows
+1. choose the Flame Graph view
+2. zoom into the widest regions first
+3. compare the result against `top`, `top -cum`, and `tree`
 
-## 7.5 `/rpc/retry`
+How to read a flame graph:
 
-Typical questions:
+- box width represents cumulative cost
+- vertical nesting represents call depth
+- deeper boxes are deeper callees
+- neighboring boxes are not a time axis
 
-- how much work is being repeated?
-- is the expensive part the final success, or the repeated failures before it?
+Important principle:
 
-Recommended workflow:
+> A flame graph is an aggregated stack-cost view, not a timeline.
 
-1. keep `delay_ms` stable
-2. change `failures`
-3. then change `max_attempts`
-4. inspect trace first
-5. compare success rate to total elapsed time
+Use flame graphs to answer:
 
-Commands:
+- which broad call path dominates total work?
+- is the parent expensive itself, or mostly through children?
+- do retries or fanout widen the cost structure?
 
-```bash
-bash scripts/capture.sh -s rpc-retry -d 10s -c 4
-go tool trace ./capture-<timestamp>-rpc-retry/trace.out
-```
+Do not use a flame graph alone when the question is about event ordering.
 
-Look for:
+For that, use tracing.
 
-- repeated work accumulation
-- failure paths that are not actually cheap
+### A good reading order for flame graphs
 
-## 7.6 `/rpc/timeout`
+1. run `top`
+2. run `top -cum`
+3. inspect the flame graph
+4. confirm hierarchy with `tree`
+5. map back to source with `list <func>`
 
-Typical questions:
+### What flame graphs do poorly
 
-- is the caller timeout too aggressive?
-- is the downstream slow, or is the caller simply giving up early?
-- does context cancellation propagate correctly?
+Flame graphs are weak at showing:
 
-Recommended workflow:
+- exact time order
+- waiting versus runnable transitions
+- why a timeout happened first
+- queueing delay without corresponding CPU cost
 
-1. keep `downstream_ms` stable
-2. reduce only `timeout_ms`
-3. inspect trace first
-4. inspect goroutines second
-5. interpret failure rate only after the timing story is clear
+So a common pairing is:
 
-Commands:
+- flame graph for structure and cost concentration
+- trace for elapsed-time ordering and scheduling behavior
 
-```bash
-bash scripts/capture.sh -s rpc-timeout -d 10s -c 4
-go tool trace ./capture-<timestamp>-rpc-timeout/trace.out
-```
+## 14. Monitoring Databases, Caches, Queues, and RPCs
 
-Look for:
+### Databases
 
-- deadline expiration before downstream completion
-- cancellation showing up as the main event rather than as incidental noise
+Important questions:
 
-## 8. A Practical Pre-Capture Checklist
+- is latency in query execution or in pool waiting?
+- are slow queries isolated or systemic?
+- is lock contention inside the DB becoming visible at the application layer?
 
-Before you capture anything, ask yourself:
+Useful signals:
 
-1. What exactly is the symptom?
-2. Which axis is most likely: compute, allocation, waiting, or call-chain amplification?
-3. What is my current hypothesis?
-4. Which route amplifies that hypothesis best?
-5. What single variable will I change this round?
-6. Which evidence type is most likely to answer the question?
-7. How will I tell whether I am misreading the result?
-8. If the evidence rejects my hypothesis, what is the next experiment?
+- query latency percentiles
+- pool in-use and wait time
+- connection count
+- error rate
+- timeout rate
+- allocation churn around scan and decode paths
 
-If you cannot answer those questions yet, do not rush into collecting more profiles.
+### Caches
 
-## 9. Common Profiling Anti-Patterns
+Important questions:
 
-### Anti-pattern 1: Defaulting to CPU for Every Slow Request
+- is hit rate stable?
+- are misses causing downstream amplification?
+- is serialization/deserialization itself expensive?
 
-Many slow systems are wait-bound, not compute-bound.
+Useful signals:
 
-Classic counterexamples in this repo:
+- hit rate
+- fill latency
+- eviction rate
+- payload size
+- CPU and alloc cost of encode/decode paths
 
-- `/db/pool`
-- `/rpc/timeout`
-- `/block`
+### Queues and background work
 
-### Anti-pattern 2: Seeing High Heap and Optimizing Allocation First
+Important questions:
 
-Heap is about what is still alive.
+- is work arriving faster than it is drained?
+- is queue lag growing?
+- are workers blocked or CPU-bound?
 
-Allocation churn is about what is being created continuously.
+Useful signals:
 
-Separate those two questions before changing code.
+- queue depth
+- oldest message age
+- processing duration
+- retry count
+- worker utilization
 
-### Anti-pattern 3: Looking Only at Success Paths
+### RPC systems
 
-Failure paths, retry paths, and timeout paths often cost more than expected.
+Important questions:
 
-That is why this repo deliberately keeps:
+- is latency dominated by one downstream or by fanout width?
+- are retries multiplying total work?
+- are timeouts caused by downstream delay or caller configuration?
 
-- `/error`
-- `/rpc/retry`
-- `/rpc/timeout`
+Useful signals:
 
-### Anti-pattern 4: Changing Many Parameters at Once
+- per-method latency
+- timeout rate
+- retry rate
+- fanout width
+- trace critical path
+- goroutine growth when concurrency expands
 
-That removes interpretability.
+## 15. Dashboards and Alerting
 
-### Anti-pattern 5: Saving Only Derived Text and Not the Raw Profiles
+A dashboard should help a human answer a question quickly.
 
-Text summaries are easy to regenerate.
+Bad dashboard:
 
-Raw `.prof` and `trace.out` files are the durable evidence.
+- dozens of panels
+- no narrative
+- no baselines
+- no relation to user experience
 
-## 10. Quick Command Appendix
+Better dashboard:
 
-### Start the service
+- top row: traffic, error rate, p95, p99
+- second row: CPU, memory, GC, goroutines
+- third row: DB pool, downstream latency, retry rate, timeout rate
+- fourth row: queue lag, cache hit rate, deployment markers
 
-```bash
-make build
-make run
-```
+Alerting principles:
 
-### Smoke check
+- alert on user-visible impact, not only raw infrastructure change
+- alert on sustained symptoms, not single noisy spikes
+- prefer ratio-based alerts where possible: error rate, timeout rate, saturation
+- include links to dashboards, traces, and runbooks
 
-```bash
-curl http://127.0.0.1:8080/ping
-```
+## 16. Common Anti-Patterns
 
-### Representative captures
+### Anti-pattern 1: Always starting with CPU
 
-```bash
-bash scripts/capture.sh -s cpu
-bash scripts/capture.sh -s db-query -d 10s -c 8
-bash scripts/capture.sh -s db-pool -d 10s -c 4 -m
-bash scripts/capture.sh -s rpc-fanout -d 10s -c 4
-bash scripts/capture.sh -s rpc-timeout -d 10s -c 4 -m
-```
+Many problems are wait-bound, not compute-bound.
 
-### Open captured profiles
+### Anti-pattern 2: Looking only at averages
 
-```bash
-go tool pprof bin/go-pprof ./capture-<timestamp>-<scenario>/cpu.prof
-go tool pprof bin/go-pprof ./capture-<timestamp>-<scenario>/allocs.prof
-go tool pprof bin/go-pprof ./capture-<timestamp>-<scenario>/heap.prof
-go tool pprof bin/go-pprof ./capture-<timestamp>-<scenario>/mutex.prof
-go tool pprof bin/go-pprof ./capture-<timestamp>-<scenario>/block.prof
-go tool trace ./capture-<timestamp>-<scenario>/trace.out
-```
+Averages hide tail behavior.
 
-### Open the browser UI
+Learn to care about:
 
-```bash
-go tool pprof -http=:0 bin/go-pprof ./capture-<timestamp>-<scenario>/cpu.prof
-```
+- p95
+- p99
+- max where appropriate
 
-### Generate a text report only when needed
+### Anti-pattern 3: Changing many variables at once
 
-```bash
-go tool pprof -top -nodecount=20 bin/go-pprof ./capture-<timestamp>-<scenario>/cpu.prof > cpu-top.txt
-```
+This destroys interpretability.
 
-Remember the hierarchy:
+### Anti-pattern 4: Treating logs, traces, and profiles as interchangeable
 
-- text reports are views
-- `.prof` and `trace.out` are evidence
+They answer different questions.
+
+### Anti-pattern 5: Saving only screenshots or text reports
+
+Raw evidence matters:
+
+- metrics history
+- raw profiles
+- raw traces
+- reproducible commands
+
+### Anti-pattern 6: Ignoring failure paths
+
+Retries, timeouts, and fallbacks can cost more than success paths.
+
+## 17. A Practical Learning Path
+
+If you are studying performance monitoring deliberately, a strong learning order is:
+
+1. learn the Golden Signals, RED, and USE
+2. learn how to read latency percentiles
+3. learn how to move from metrics to traces
+4. learn how to read `top`, `top -cum`, and `tree`
+5. learn flame-graph interpretation
+6. learn allocation versus heap-liveness distinction
+7. learn wait-heavy diagnosis with mutex, block, and trace
+8. learn system-level reasoning: DB pools, queues, fanout, retries, timeouts
+
+## 18. Suggested Hands-On Exercises
+
+You do not need a production environment to learn these ideas.
+
+Try these exercises with any small Go service or sandbox application:
+
+### Exercise 1: CPU hotspot
+
+- create a compute-heavy endpoint
+- capture a CPU profile
+- identify the leaf hotspot with `top`
+- confirm the call path with `tree`
+- inspect the flame graph
+
+### Exercise 2: Allocation churn
+
+- create an endpoint that repeatedly allocates short-lived objects
+- compare `allocs` versus `heap`
+- explain why one can be high while the other remains moderate
+
+### Exercise 3: Retained memory
+
+- deliberately keep references alive
+- compare before and after heap captures
+- explain why memory does not return immediately
+
+### Exercise 4: Queueing instead of compute
+
+- throttle a worker pool or connection pool
+- increase concurrency
+- compare CPU profile against block profile and trace
+- explain why latency grows without matching CPU growth
+
+### Exercise 5: Fanout and retries
+
+- add parallel downstream calls
+- then add retries
+- compare traces and CPU profiles
+- identify where total work is multiplied
+
+### Exercise 6: Timeout behavior
+
+- set the caller deadline shorter than the downstream latency
+- inspect trace and logs
+- identify where cancellation begins and how it propagates
+
+## 19. A Short Checklist for Real Investigations
+
+Before you begin:
+
+1. what exactly is the user-visible symptom?
+2. what changed?
+3. which performance axis is most likely involved?
+4. what is your current hypothesis?
+5. what single experiment can test it?
+6. what evidence would disprove your hypothesis?
+
+During investigation:
+
+1. keep a record of commands and timestamps
+2. compare before and after under similar load
+3. preserve raw evidence
+4. do not overfit one profile view
+
+After investigation:
+
+1. write the mechanism, not just the symptom
+2. record what signal would detect this earlier next time
+3. decide whether the fix belongs in code, configuration, architecture, or capacity planning
+
+## 20. Final Principle
+
+Performance monitoring is not about producing more dashboards, more logs, or more profiles.
+
+It is about reducing uncertainty.
+
+The best engineers are not the ones who memorize the most commands. They are the ones who can move from:
+
+- symptom
+- to hypothesis
+- to evidence
+- to mechanism
+- to a justified fix
+
+with as little wasted motion as possible.
